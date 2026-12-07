@@ -1,7 +1,7 @@
 // Token Radar's board and research note. One static page, no framework, no network.
 // It reads window.RADAR, written beside this page by main.ts, and renders the ranked board,
 // a sortable and filterable table, a detail note with the model's arithmetic and a farm plan,
-// and the live-token view. Every figure comes from the sealed snapshot.
+// the live-token view and the coverage reconciliation. Every figure comes from the sealed snapshot.
 
 (function () {
   'use strict';
@@ -39,6 +39,11 @@
     return (n > 0 ? '+' : '') + n.toFixed(2) + '%';
   }
 
+  function fmtOdds(n) {
+    if (n === null || n === undefined || !isFinite(n)) return 'n/a';
+    return (n * 100).toFixed(1) + '%';
+  }
+
   function pctClass(n) {
     if (n === null || n === undefined || !isFinite(n)) return 'flat';
     if (n > 0.005) return 'up';
@@ -72,17 +77,27 @@
     return chains.slice(0, 2).join(', ') + ' +' + (chains.length - 2);
   }
 
+  function bandText(r) {
+    if (r.rank_p05 === r.rank_p95) return 'rank #' + r.rank_p05;
+    return 'rank #' + r.rank_p05 + ' to #' + r.rank_p95;
+  }
+
   /* ---------- the model, repeated so any row can be checked ---------- */
 
   function modelParts(row) {
     var m = DATA.model;
+    var tvl = Math.max(row.tvl_usd, 1);
+    var logTvl = Math.log(tvl) / Math.LN10;
     var growth = Math.min(m.growth_cap, Math.max(m.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
     var growthMult = 1 + (growth / 100) * m.growth_weight;
     var age = row.age_days === null || row.age_days === undefined ? m.unknown_age_days : row.age_days;
     var maturity = m.maturity_floor + (Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days) * m.maturity_range;
-    var base = row.tvl_usd * m.base_multiple;
+    var logSize = m.curve_intercept + m.curve_slope * logTvl;
+    var base = Math.pow(10, logSize);
     var implied = Math.max(1, Math.round(base * growthMult * maturity));
-    return { growth: growth, growthMult: growthMult, maturity: maturity, base: base, implied: implied, age: age };
+    var odds = row.token_odds;
+    var expected = Math.max(1, Math.round(implied * odds));
+    return { tvl: tvl, logTvl: logTvl, growth: growth, growthMult: growthMult, maturity: maturity, base: base, logSize: logSize, implied: implied, odds: odds, expected: expected, age: age };
   }
 
   /* ---------- the farm plan, derived from the record ---------- */
@@ -212,6 +227,8 @@
     if (key === 'tvl') return r.tvl_usd;
     if (key === 'change') return r.change_7d === null ? -999 : r.change_7d;
     if (key === 'age') return r.age_days === null ? -1 : r.age_days;
+    if (key === 'odds') return r.token_odds;
+    if (key === 'expected') return r.expected_value_usd;
     if (key === 'name') return r.name.toLowerCase();
     return r.implied_value_usd;
   }
@@ -227,7 +244,7 @@
   }
 
   function labelFor(s) {
-    return { implied: 'implied value', tvl: 'TVL', change: 'seven-day change', age: 'tokenless age', rank: 'rank', name: 'name' }[s] || s;
+    return { implied: 'implied value', tvl: 'TVL', change: 'seven-day change', age: 'tokenless age', rank: 'rank', name: 'name', odds: 'token odds', expected: 'expected value' }[s] || s;
   }
 
   function directionText() {
@@ -239,22 +256,24 @@
   /* ---------- board view ---------- */
 
   function lead() {
-    var floor = '$' + Math.round(DATA.floor_usd / 1e6) + 'M';
+    var cov = DATA.coverage;
+    var leftOut = DATA.early_size;
+    var aboveFloor = DATA.rows.filter(function (r) { return !r.on_watchlist && r.tvl_usd >= DATA.floor_usd; }).length;
     return '<section class="lead" aria-labelledby="lead-title">' +
-      '<div><h1 id="lead-title">The protocols without a token, ranked.</h1>' +
-      '<p class="deck"><strong>' + DATA.board_size + ' protocols</strong> are on the board: every one of the <strong>' + DATA.watchlist_size + '</strong> watchlist protocols, plus <strong>' + DATA.early_size + '</strong> tokenless protocols found below the ' + floor + ' floor. Implied value comes from TVL, seven-day growth and tokenless age. Each row carries a farm plan with its cost and its time.</p></div>' +
+      '<div><h1 id="lead-title">Every tokenless protocol worth ranking, priced.</h1>' +
+      '<p class="deck"><strong>' + cov.total + ' protocols</strong> in the snapshot: <strong>' + DATA.board_size + ' tokenless protocols ranked</strong>, and <strong>' + cov.live + ' live tokens</strong>, <strong>' + cov.exchange + ' exchanges</strong> and <strong>' + cov.set_aside + ' wrapped, staked or versioned products</strong> accounted for. The board carries all <strong>' + DATA.watchlist_size + '</strong> watchlist names and <strong>' + leftOut + '</strong> more the watchlist leaves out, ' + aboveFloor + ' of them above the floor. Implied value comes from a size curve fitted on this snapshot\'s live tokens, then growth, tokenless age and a 400-run rank band; token odds and expected value sit beside it. Every row carries a farm plan with its cost and its time.</p></div>' +
       '<div class="facts"><h2>In this edition</h2><dl>' +
       '<div class="fact"><dt>On the board</dt><dd>' + DATA.board_size + '</dd></div>' +
       '<div class="fact"><dt>Watchlist covered</dt><dd>' + DATA.watchlist_size + ' of ' + DATA.watchlist_size + '</dd></div>' +
-      '<div class="fact"><dt>Found below the floor</dt><dd>' + DATA.early_size + '</dd></div>' +
-      '<div class="fact"><dt>Live tokens set aside</dt><dd>' + DATA.live_size + '</dd></div>' +
+      '<div class="fact"><dt>Snapshot accounted</dt><dd>' + cov.total + ' of ' + cov.total + '</dd></div>' +
+      '<div class="fact"><dt>Token odds, held out</dt><dd>' + DATA.odds.auc.toFixed(3) + ' AUC</dd></div>' +
       '</dl></div></section>';
   }
 
   function boardHead() {
     var live = state.tab === 'live';
     return '<div class="board-head"><h2 id="board-title">' + (live ? 'Live tokens' : 'The board') + '</h2>' +
-      '<p class="hint">' + (live ? 'Priced by the market, not the model.' : 'Click a column heading to sort. Open a protocol for its farm plan.') + '</p></div>';
+      '<p class="hint">' + (live ? 'Priced by the market, not the model.' : 'Click a column heading to sort. Open a protocol for its arithmetic and farm plan.') + '</p></div>';
   }
 
   function toolbar() {
@@ -281,7 +300,7 @@
     if (state.q) filters.push('search "' + state.q + '"');
     if (state.category !== 'all') filters.push(state.category);
     if (state.chain !== 'all') filters.push(state.chain);
-    return '<div class="countline"><span>' + rows.length + ' of ' + DATA.board_size + ' protocols, sorted by ' + esc(labelFor(state.sort)) + ', ' + esc(directionText()) + '</span>' +
+    return '<div class="countline"><span>' + rows.length + ' of ' + DATA.board_size + ' ranked protocols, sorted by ' + esc(labelFor(state.sort)) + ', ' + esc(directionText()) + '</span>' +
       (filters.length ? '<span class="active-filters"><span class="filter-note">Filtered by ' + esc(filters.join(', ')) + '</span></span>' : '') +
       '</div>';
   }
@@ -310,7 +329,9 @@
         '<td class="num hide-sm">' + fmtUsd(r.tvl_usd) + '</td>' +
         '<td class="num"><span class="delta ' + pctClass(r.change_7d) + '">' + fmtPct(r.change_7d) + '</span></td>' +
         '<td class="num hide-sm">' + fmtAge(r.age_days) + '</td>' +
-        '<td class="num implied">' + fmtUsd(r.implied_value_usd) + '</td>' +
+        '<td class="num implied">' + fmtUsd(r.implied_value_usd) + '<span class="band">' + bandText(r) + '</span></td>' +
+        '<td class="num hide-sm">' + fmtOdds(r.token_odds) + '</td>' +
+        '<td class="num expected hide-sm">' + fmtUsd(r.expected_value_usd) + '</td>' +
         '</tr>';
     }).join('');
     return '<div class="table-wrap"><table class="board"><caption class="sr-only">Tokenless protocols ranked by implied value</caption><thead><tr>' +
@@ -320,6 +341,8 @@
       sortTh('change', '7-day', 'num') +
       sortTh('age', 'Age', 'num hide-sm') +
       sortTh('implied', 'Implied value', 'num') +
+      sortTh('odds', 'Token odds', 'num hide-sm') +
+      sortTh('expected', 'Expected', 'num hide-sm') +
       '</tr></thead><tbody>' + body + '</tbody></table></div>';
   }
 
@@ -351,24 +374,37 @@
   }
 
   function method() {
-    var m = DATA.model;
-    var floor = '$' + Math.round(DATA.floor_usd / 1e6) + 'M';
+    var m = DATA.model, c = DATA.curve, o = DATA.odds, cov = DATA.coverage;
     return '<section class="method" aria-labelledby="method-title"><div>' +
       '<h2 id="method-title">How the number is made</h2>' +
-      '<p>Implied value starts from the protocol\'s TVL. Multiply by ' + m.base_multiple + ', then by a growth multiplier that clamps the seven-day change between ' + m.growth_floor + '% and ' + m.growth_cap + '% and weights it at ' + m.growth_weight + ', then by a maturity multiplier that rises from ' + m.maturity_floor + ' to 1 as tokenless age goes from zero to ' + m.maturity_days + ' days. A protocol with no listing date is scored at ' + m.unknown_age_days + ' days.</p>' +
-      '<p>The board keeps every watchlist protocol and adds the ' + DATA.early_size + ' largest tokenless protocols below the ' + floor + ' floor. Protocols whose token already trades, and exchanges, stay outside the ranking. No name is special-cased, and this page recomputes each row so the arithmetic can be checked by hand.</p>' +
-      '<p>Farm plan costs and times are planning estimates in US dollars, not quotes: gas and yields move with the chain and the hour. The capital figure is the amount a step asks you to put at risk, and it stays in the position until you withdraw.</p>' +
-      '<p class="formula">implied = TVL x ' + m.base_multiple + ' x growth x maturity</p>' +
-      '</div><div><table class="consts"><caption class="sr-only">Model constants</caption><tbody>' +
-      '<tr><td>Base multiple</td><td>' + m.base_multiple + '</td></tr>' +
-      '<tr><td>Growth weight</td><td>' + m.growth_weight + '</td></tr>' +
-      '<tr><td>Growth floor</td><td>' + m.growth_floor + '%</td></tr>' +
-      '<tr><td>Growth cap</td><td>' + m.growth_cap + '%</td></tr>' +
-      '<tr><td>Maturity floor</td><td>' + m.maturity_floor + '</td></tr>' +
-      '<tr><td>Maturity range</td><td>' + m.maturity_range + '</td></tr>' +
-      '<tr><td>Maturity days</td><td>' + m.maturity_days + '</td></tr>' +
-      '<tr><td>Unknown age</td><td>' + m.unknown_age_days + 'd</td></tr>' +
-      '</tbody></table></div></section>';
+      '<p>Implied value is what a token would be worth if the protocol\'s record stayed as it is. The size curve is fitted here, on the snapshot\'s own ' + c.n + ' live tokens that are not wrapped, staked, bridged or exchange products: log10(value) = ' + c.intercept + ' + ' + c.slope + ' x log10(TVL). On this snapshot the fit has an R² of ' + c.r2 + '. Held out five ways, its median miss is ' + c.cv_median_multiple + 'x and its RMSE is ' + c.cv_rmse + ' in log10 dollars.</p>' +
+      '<p>The curve prices size alone. Seven-day growth is clamped to ' + m.growth_floor + '% to ' + m.growth_cap + '% and weighted at ' + m.growth_weight + '; tokenless age scales the result from ' + m.maturity_floor + ' at zero days to 1 at ' + m.maturity_days + ' days; a missing age is scored at ' + m.unknown_age_days + ' days. Token odds are a logistic model over log TVL, log age, chain count and the 18 largest categories, trained on ' + o.n + ' protocols. Out of fold, it separates live tokens from tokenless records with an AUC of ' + o.auc + ' and a Brier score of ' + o.brier + ' against a ' + o.base_rate + ' base rate. Expected value is implied value times token odds. Rank bands are the 5th to 95th percentile of ' + DATA.bootstrap_runs + ' resamples of TVL, growth and age.</p>' +
+      '<p>The board ranks every watchlist protocol and every other tokenless protocol the snapshot records that is not a wrapped, staked, bridged or versioned product. Protocols whose token already trades are in their own tab, priced by the market, never mixed into the ranking. No protocol name is special-cased: the same functions score every row, and this page recomputes each row so the arithmetic can be checked by hand.</p>' +
+      '<p>Farm costs and times are planning estimates in US dollars, not quotes: gas and yields move with the chain and the hour. The capital figure is what a step asks you to put at risk, and it stays in the position until you withdraw.</p>' +
+      '<p class="formula">size = 10^(' + c.intercept + ' + ' + c.slope + ' x log10(TVL)) ; implied = size x growth x maturity ; expected = implied x odds</p>' +
+      '</div><div>' +
+      '<p class="kicker">Coverage of the snapshot</p>' +
+      '<table class="consts"><caption class="sr-only">Every protocol in the snapshot, accounted for</caption><tbody>' +
+      '<tr><td>Ranked on the board</td><td>' + cov.ranked + '</td></tr>' +
+      '<tr><td>Token already trades</td><td>' + cov.live + '</td></tr>' +
+      '<tr><td>Exchanges</td><td>' + cov.exchange + '</td></tr>' +
+      '<tr><td>Wrapped, staked or versioned</td><td>' + cov.set_aside + '</td></tr>' +
+      '<tr class="total"><td>Snapshot total</td><td>' + cov.total + '</td></tr>' +
+      '</tbody></table>' +
+      '<p class="kicker">Fitted model</p>' +
+      '<table class="consts"><caption class="sr-only">Fitted model and held-out validation</caption><tbody>' +
+      '<tr><td>Curve sample</td><td>' + c.n + ' live tokens</td></tr>' +
+      '<tr><td>Curve intercept</td><td>' + c.intercept + '</td></tr>' +
+      '<tr><td>Curve slope</td><td>' + c.slope + '</td></tr>' +
+      '<tr><td>Curve R²</td><td>' + c.r2 + '</td></tr>' +
+      '<tr><td>Curve held-out miss</td><td>' + c.cv_median_multiple + 'x median</td></tr>' +
+      '<tr><td>Odds sample</td><td>' + o.n + ' protocols</td></tr>' +
+      '<tr><td>Odds AUC, held out</td><td>' + o.auc + '</td></tr>' +
+      '<tr><td>Odds Brier, held out</td><td>' + o.brier + '</td></tr>' +
+      '<tr><td>Base rate</td><td>' + o.base_rate + '</td></tr>' +
+      '<tr><td>Bootstrap runs</td><td>' + DATA.bootstrap_runs + '</td></tr>' +
+      '</tbody></table>' +
+      '</div></section>';
   }
 
   function renderBoard() {
@@ -461,7 +497,7 @@
 
     app.innerHTML = '<section class="detail">' +
       '<button type="button" class="back" id="back">Back to the board</button>' +
-      '<p class="rankline">Rank ' + r.rank + ' of ' + DATA.board_size + ', tokenless, ' + (r.on_watchlist ? 'on the watchlist' : 'found below the floor') + '</p>' +
+      '<p class="rankline">Rank ' + r.rank + ' of ' + DATA.board_size + ', tokenless, ' + (r.on_watchlist ? 'on the watchlist' : 'left out by the watchlist') + '</p>' +
       '<h1>' + esc(r.name) + '</h1>' +
       '<p class="meta">' + esc(r.category || 'Uncategorised') + ' / ' + chainLine + ' / tracked since ' + esc(r.listed_at ? dateText(r.listed_at) : 'an unknown date') + '</p>' +
       '<div class="value-block"><span class="label">Implied value</span><span class="value">' + fmtUsd(parts.implied) + '</span><span class="exact">' + fmtFull(parts.implied) + '</span></div>' +
@@ -469,7 +505,7 @@
       '<div class="fact-cell"><span class="k">TVL</span><span class="v">' + fmtUsd(r.tvl_usd) + '</span></div>' +
       '<div class="fact-cell"><span class="k">Seven-day change</span><span class="v ' + pctClass(r.change_7d) + '">' + fmtPct(r.change_7d) + '</span></div>' +
       '<div class="fact-cell"><span class="k">Tokenless age</span><span class="v">' + fmtAge(r.age_days) + '</span></div>' +
-      '<div class="fact-cell"><span class="k">TVL rank</span><span class="v">#' + tvlRank + '</span></div>' +
+      '<div class="fact-cell"><span class="k">Rank band, 90%</span><span class="v">' + bandText(r) + '</span></div>' +
       '</div>' +
       '<div class="note-grid"><div><h2>Farm plan</h2><ol class="plan">' +
       plan.map(function (s) {
@@ -477,15 +513,19 @@
       }).join('') +
       '</ol></div><div><h2>The arithmetic</h2>' +
       '<table class="ledger"><caption class="sr-only">Implied value arithmetic</caption><tbody>' +
-      '<tr><td>TVL</td><td>' + fmtFull(r.tvl_usd) + '</td></tr>' +
-      '<tr><td>Base multiple</td><td>' + m.base_multiple + '</td></tr>' +
-      '<tr><td>TVL x base</td><td>' + fmtFull(parts.base) + '</td></tr>' +
-      '<tr><td>Growth multiplier</td><td>' + parts.growthMult.toFixed(3) + '</td></tr>' +
-      '<tr><td>Maturity multiplier</td><td>' + parts.maturity.toFixed(3) + '</td></tr>' +
+      '<tr><td>TVL</td><td>' + fmtFull(parts.tvl) + '</td></tr>' +
+      '<tr><td>log10(TVL)</td><td>' + parts.logTvl.toFixed(4) + '</td></tr>' +
+      '<tr><td>Curve</td><td>' + m.curve_intercept + ' + ' + m.curve_slope + ' x log10(TVL)</td></tr>' +
+      '<tr><td>Size value</td><td>' + fmtFull(parts.base) + '</td></tr>' +
+      '<tr><td>Growth multiplier</td><td>' + parts.growthMult.toFixed(4) + '</td></tr>' +
+      '<tr><td>Maturity multiplier</td><td>' + parts.maturity.toFixed(4) + '</td></tr>' +
       '<tr class="total"><td>Implied value</td><td>' + fmtFull(parts.implied) + '</td></tr>' +
+      '<tr><td>Token odds</td><td>' + fmtOdds(parts.odds) + '</td></tr>' +
+      '<tr><td>Expected value</td><td>' + fmtFull(parts.expected) + '</td></tr>' +
+      '<tr><td>Rank band, 90%</td><td>' + bandText(r) + '</td></tr>' +
       '</tbody></table>' +
-      '<p class="formula-line">' + fmtFull(r.tvl_usd) + ' x ' + m.base_multiple + ' x ' + parts.growthMult.toFixed(3) + ' x ' + parts.maturity.toFixed(3) + ' = ' + fmtFull(parts.implied) + '</p>' +
-      '<p class="why">It holds <strong>' + fmtFull(r.tvl_usd) + '</strong> of TVL, rank #' + tvlRank + ' on the board, ' + changeLine + ', and has run <strong>' + fmtAge(r.age_days) + '</strong> with no token. The same three figures score every row.</p>' +
+      '<p class="formula-line">' + fmtFull(parts.tvl) + ' TVL x growth ' + parts.growthMult.toFixed(3) + ' x maturity ' + parts.maturity.toFixed(3) + ' = ' + fmtFull(parts.implied) + '</p>' +
+      '<p class="why">It holds <strong>' + fmtFull(parts.tvl) + '</strong> of TVL, rank #' + tvlRank + ' on the board, ' + changeLine + ', and has run <strong>' + fmtAge(r.age_days) + '</strong> with no token. The size curve prices that at ' + fmtFull(parts.base) + '; growth and age move it to ' + fmtFull(parts.implied) + '. Its launch odds are <strong>' + fmtOdds(parts.odds) + '</strong>, so its expected value is ' + fmtFull(parts.expected) + '. The same functions score every row.</p>' +
       '<div class="nearby"><h2>Nearby on the board</h2><ul>' +
       neighbours.map(function (n) {
         return '<li><a href="#p=' + encodeURIComponent(n.slug) + '" data-slug="' + esc(n.slug) + '"><span class="n"><span class="r">#' + n.rank + '</span> ' + esc(n.name) + '</span><span class="v">' + fmtUsd(n.implied_value_usd) + '</span></a></li>';
@@ -538,7 +578,7 @@
 
   document.getElementById('edition').textContent = 'DefiLlama snapshot, ' + dateText(DATA.as_of);
   document.getElementById('floor').textContent = 'Floor $' + Math.round(DATA.floor_usd / 1e6) + 'M';
-  document.getElementById('footsrc').textContent = DATA.source + '. Model ' + DATA.model_version + ', ' + DATA.board_size + ' rows, snapshot ' + dateText(DATA.as_of) + '.';
+  document.getElementById('footsrc').textContent = DATA.source + '. Model ' + DATA.model_version + ', ' + DATA.board_size + ' rows, ' + DATA.coverage.total + ' protocols accounted for, snapshot ' + dateText(DATA.as_of) + '.';
 
   readHash();
   if (state.selected) {
