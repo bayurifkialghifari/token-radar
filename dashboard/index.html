@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Radar — pre-token protocols ranked by implied value</title>
+<meta name="description" content="A radar for protocols whose token does not exist yet: every watchlist protocol ranked by an implied value derived from TVL, seven-day growth and tokenless age, with a farm plan for each.">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip" href="#app">Skip to the radar</a>
+<header class="topbar">
+  <div class="brand">
+    <span class="mark" aria-hidden="true"><span class="mark-ring"></span><span class="mark-dot"></span></span>
+    <span class="wordmark">TOKEN<span>RADAR</span></span>
+    <span class="ver" id="ver">radar-2</span>
+  </div>
+  <div class="topmeta">
+    <span id="asof">snapshot</span>
+    <span class="sep">/</span>
+    <span>DefiLlama</span>
+    <span class="sep">/</span>
+    <span id="floor">floor</span>
+  </div>
+</header>
+<main id="app" tabindex="-1" aria-busy="true"></main>
+<footer class="foot">
+  <p><strong>Token Radar</strong> reads one sealed DefiLlama snapshot. It never calls the network: every number on the page is in the snapshot it was built from.</p>
+  <p id="footsrc">Source: DefiLlama protocols.</p>
+</footer>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
