@@ -57,6 +57,14 @@ export interface ModelConstants {
   unknown_age_days: number;
 }
 
+/** One candidate curve term, and how it did out of fold against the size-only base. */
+export interface CurveTerm {
+  term: string;
+  cv_median_multiple: number;
+  cv_rmse: number;
+  kept: boolean;
+}
+
 /** The fitted size curve and what it missed on held-out folds. */
 export interface CurveFit {
   intercept: number;
@@ -65,6 +73,17 @@ export interface CurveFit {
   cv_rmse: number;
   cv_median_multiple: number;
   r2: number;
+  terms: CurveTerm[];
+}
+
+/** The money side of a farm plan: what one position asks for, what it may return, and what it costs. */
+export interface FarmEconomics {
+  plan_usd: number;
+  drop_usd: number;
+  fees_usd: number;
+  net_usd: number;
+  net_per_hour: number;
+  verdict: 'Farm' | 'Marginal' | 'Skip';
 }
 
 /** The fitted token-odds model and its held-out discrimination. */
@@ -121,6 +140,12 @@ export interface BoardRow {
   rank_p05: number;
   rank_p50: number;
   rank_p95: number;
+  plan_usd: number;
+  drop_usd: number;
+  fees_usd: number;
+  net_usd: number;
+  net_per_hour: number;
+  verdict: 'Farm' | 'Marginal' | 'Skip';
   model: {
     curve_base_usd: number;
     growth_pct: number;
@@ -152,6 +177,12 @@ export interface RadarRow {
   rank_p95: number;
   growth_multiplier: number;
   maturity_multiplier: number;
+  plan_usd: number;
+  drop_usd: number;
+  fees_usd: number;
+  net_usd: number;
+  net_per_hour: number;
+  verdict: 'Farm' | 'Marginal' | 'Skip';
 }
 
 /** A live-token protocol: it already trades, so the page shows the market's own value. */
@@ -180,6 +211,12 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  worth_farming: number;
+  farm_threshold_usd: number;
+  econ_share: number;
+  econ_weeks: number;
+  econ_hours: number;
+  board_checksum: string;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -293,55 +330,108 @@ function hashUnit(text: string): number {
   return (h >>> 0) / 4294967296;
 }
 
-/** Ordinary least squares on log10(market cap) against log10(TVL), with a five-fold held-out error. */
+/** Ordinary least squares on log10(market cap) against log10(TVL), with held-out term tests. */
 function fitCurve(snapshot: Snapshot): CurveFit {
   const pairs = snapshot.protocols.filter(
     (p) => !isPreToken(p) && !isSetAside(p) && (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0,
   );
-  const xy = pairs.map((p) => [Math.log10(p.tvl_usd), Math.log10(p.mcap_usd ?? 1)] as const);
-  const ols = (rows: readonly (readonly [number, number])[]): { a: number; b: number } => {
-    let sx = 0, sy = 0, sxx = 0, sxy = 0;
-    for (const [x, y] of rows) {
-      sx += x;
-      sy += y;
-      sxx += x * x;
-      sxy += x * y;
+  const y = pairs.map((p) => Math.log10(p.mcap_usd ?? 1));
+
+  /** Solve a small dense linear system by pivoted elimination. */
+  const solve = (A: number[][], b: number[]): number[] => {
+    const k = b.length;
+    const M = A.map((row, i) => [...row, b[i]!]);
+    for (let i = 0; i < k; i++) {
+      let pivot = i;
+      for (let r = i + 1; r < k; r++) if (Math.abs(M[r]![i]!) > Math.abs(M[pivot]![i]!)) pivot = r;
+      [M[i], M[pivot]] = [M[pivot]!, M[i]!];
+      const d = M[i]![i]! || 1e-12;
+      for (let j = i; j <= k; j++) M[i]![j]! /= d;
+      for (let r = 0; r < k; r++) {
+        if (r === i) continue;
+        const f = M[r]![i]!;
+        for (let j = i; j <= k; j++) M[r]![j]! -= f * M[i]![j]!;
+      }
     }
-    const n = rows.length;
-    const denom = n * sxx - sx * sx;
-    const b = Math.abs(denom) < 1e-12 ? 0 : (n * sxy - sx * sy) / denom;
-    const a = (sy - b * sx) / n;
-    return { a, b };
+    return M.map((row) => row[k]!);
   };
-  const final = ols(xy);
-  // Five-fold held-out error: fit on four folds, predict the fifth.
-  const errors: number[] = [];
-  for (let fold = 0; fold < 5; fold++) {
-    const train = xy.filter((_, i) => Math.floor(hashUnit(pairs[i]!.slug) * 5) !== fold);
-    const test = xy.filter((_, i) => Math.floor(hashUnit(pairs[i]!.slug) * 5) === fold);
-    if (train.length < 10 || test.length === 0) continue;
-    const { a, b } = ols(train);
-    for (const [x, y] of test) errors.push(y - (a + b * x));
+
+  const ols = (X: number[][], target: number[]): number[] => {
+    const k = X[0]?.length ?? 0;
+    const A = Array.from({ length: k }, () => Array<number>(k).fill(0));
+    const b = Array<number>(k).fill(0);
+    for (let i = 0; i < X.length; i++) {
+      for (let j = 0; j < k; j++) {
+        b[j]! += X[i]![j]! * target[i]!;
+        for (let l = 0; l < k; l++) A[j]![l]! += X[i]![j]! * X[i]![l]!;
+      }
+    }
+    return solve(A, b);
+  };
+
+  const predict = (coef: number[], x: number[]): number => x.reduce((s, v, j) => s + v * coef[j]!, 0);
+
+  /** Five-fold held-out miss for one feature set. */
+  const cvTerm = (features: (p: SnapshotProtocol) => number[]): { median: number; rmse: number } => {
+    const X = pairs.map(features);
+    const errors: number[] = [];
+    for (let fold = 0; fold < 5; fold++) {
+      const train = pairs.map((_, i) => i).filter((i) => Math.floor(hashUnit(pairs[i]!.slug) * 5) !== fold);
+      const test = pairs.map((_, i) => i).filter((i) => Math.floor(hashUnit(pairs[i]!.slug) * 5) === fold);
+      if (train.length < 10 || test.length === 0) continue;
+      const coef = ols(train.map((i) => X[i]!), train.map((i) => y[i]!));
+      for (const i of test) errors.push(y[i]! - predict(coef, X[i]!));
+    }
+    const abs = errors.map((e) => Math.abs(e)).sort((a, b) => a - b);
+    return {
+      median: abs.length === 0 ? 0 : abs[Math.floor(abs.length / 2)]!,
+      rmse: errors.length === 0 ? 0 : Math.sqrt(errors.reduce((s, e) => s + e * e, 0) / errors.length),
+    };
+  };
+
+  const logT = (p: SnapshotProtocol): number => Math.log10(p.tvl_usd);
+  const growth = (p: SnapshotProtocol): number => Math.min(110, Math.max(-55, p.change_7d ?? 0)) / 100;
+  const logAge = (p: SnapshotProtocol): number => Math.log1p(ageDays(snapshot.as_of, p.listed_at) ?? 365);
+  const chains = (p: SnapshotProtocol): number => Math.min(p.chains.length, 10);
+
+  const specs: { term: string; feature: (p: SnapshotProtocol) => number[] }[] = [
+    { term: 'size, log10(TVL)', feature: (p) => [1, logT(p)] },
+    { term: '+ seven-day growth', feature: (p) => [1, logT(p), growth(p)] },
+    { term: '+ tokenless age', feature: (p) => [1, logT(p), logAge(p)] },
+    { term: '+ chain count', feature: (p) => [1, logT(p), chains(p)] },
+    { term: '+ log10(TVL) squared', feature: (p) => [1, logT(p), logT(p) ** 2] },
+  ];
+  const results = specs.map((spec) => {
+    const r = cvTerm(spec.feature);
+    return { term: spec.term, cv_median_multiple: round4(Math.pow(10, r.median)), cv_rmse: round4(r.rmse), kept: false };
+  });
+  const base = results[0]!;
+  for (let i = 1; i < results.length; i++) {
+    const r = results[i]!;
+    // A term joins the curve only if it cuts the held-out median by a tenth and does not raise RMSE.
+    r.kept = r.cv_median_multiple < base.cv_median_multiple * 0.9 && r.cv_rmse <= base.cv_rmse;
   }
-  const rmse = errors.length === 0 ? 0 : Math.sqrt(errors.reduce((s, e) => s + e * e, 0) / errors.length);
-  const abs = errors.map((e) => Math.abs(e)).sort((x, y) => x - y);
-  const median = abs.length === 0 ? 0 : abs[Math.floor(abs.length / 2)]!;
-  // R^2 on the final fit.
+  base.kept = true;
+
+  const final = ols(pairs.map((p) => [1, logT(p)]), y);
+  const intercept = final[0]!;
+  const slope = final[1]!;
   let sy = 0, syy = 0;
-  for (const [, y] of xy) {
-    sy += y;
-    syy += y * y;
+  for (const v of y) {
+    sy += v;
+    syy += v * v;
   }
   let ssr = 0;
-  for (const [x, y] of xy) ssr += (y - (final.a + final.b * x)) ** 2;
-  const sst = syy - (sy * sy) / Math.max(xy.length, 1);
+  for (let i = 0; i < pairs.length; i++) ssr += (y[i]! - (intercept + slope * logT(pairs[i]!))) ** 2;
+  const sst = syy - (sy * sy) / Math.max(pairs.length, 1);
   return {
-    intercept: round4(final.a),
-    slope: round4(final.b),
+    intercept: round4(intercept),
+    slope: round4(slope),
     n: pairs.length,
-    cv_rmse: round4(rmse),
-    cv_median_multiple: round4(Math.pow(10, median)),
+    cv_rmse: base.cv_rmse,
+    cv_median_multiple: base.cv_median_multiple,
     r2: sst <= 0 ? 0 : round4(1 - ssr / sst),
+    terms: results,
   };
 }
 
@@ -557,6 +647,7 @@ export function buildBoard(
   const bands = rankBands(scored.map((s) => ({ p: s.p, age: s.age, model })), 400);
   const rows = scored.map((s, i) => {
     const band = bands.get(s.p.slug)!;
+    const econ = farmEconomics(s.p, s.implied);
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -577,6 +668,12 @@ export function buildBoard(
       rank_p05: band.p05,
       rank_p50: band.p50,
       rank_p95: band.p95,
+      plan_usd: econ.plan_usd,
+      drop_usd: econ.drop_usd,
+      fees_usd: econ.fees_usd,
+      net_usd: econ.net_usd,
+      net_per_hour: econ.net_per_hour,
+      verdict: econ.verdict,
       model: {
         curve_base_usd: Math.round(s.base),
         growth_pct: s.growthPct,
@@ -584,7 +681,7 @@ export function buildBoard(
         maturity_multiplier: round4(s.maturityMult),
         age_days: s.age,
       },
-      farm_steps: farmSteps(s.p, s.age).map(stepText),
+      farm_steps: farmSteps(s.p, s.age, econ).map(stepText),
     };
   });
 
@@ -619,17 +716,60 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
+/** The money assumptions behind a farm plan. They are stated on the dashboard, not hidden here. */
+export const ECON = {
+  share: 0.075,
+  weeks: 12,
+  hours: 4.4,
+  farm_min_usd: 75,
+} as const;
+
+/** Chains where a twelve-week farm costs a few dollars in gas rather than tens. */
+const CHEAP_FEES = new Set([
+  'Base', 'Arbitrum', 'Optimism', 'Polygon', 'Solana', 'BSC', 'Binance', 'Avalanche', 'Blast',
+  'Sonic', 'Unichain', 'Linea', 'Scroll', 'zkSync', 'Mantle', 'Berachain', 'Plume', 'Ink',
+  'Stellar', 'Tron', 'Sui', 'Aptos', 'Ton', 'Near', 'Sei', 'Hyperliquid', 'Monad',
+]);
+
 /** The first chain a protocol names, or a neutral phrase. */
 function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
-/** How much capital one farm position needs, from the protocol's own TVL. */
-function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 250;
-  if (p.tvl_usd >= 1_000_000_000) return 150;
-  if (p.tvl_usd >= 100_000_000) return 100;
-  return 50;
+/** What twelve weeks of setup and weekly actions cost on the protocol's first chain. */
+function feesFor(p: SnapshotProtocol): number {
+  const chain = p.chains[0] ?? '';
+  if (chain === 'Ethereum') return 32;
+  if (CHEAP_FEES.has(chain)) return 3.4;
+  return 8;
+}
+
+/** One position's plan size: 0.02% of TVL, kept between $100 and $10,000. */
+function planSize(p: SnapshotProtocol): number {
+  const raw = Math.round((p.tvl_usd * 0.0002) / 100) * 100;
+  return Math.min(10_000, Math.max(100, raw));
+}
+
+/**
+ * A farm plan's money side. A launch is assumed to put 7.5% of the implied value in the hands of
+ * the protocol's TVL providers, pro rata; the position, the twelve-week fee estimate and the hours
+ * are stated on the page. This is a planning estimate, not a promise of an airdrop.
+ */
+export function farmEconomics(p: SnapshotProtocol, impliedUsd: number): FarmEconomics {
+  const plan = planSize(p);
+  const drop = (plan / Math.max(p.tvl_usd, 1)) * impliedUsd * ECON.share;
+  const fees = feesFor(p);
+  const net = drop - fees;
+  const netPerHour = net / ECON.hours;
+  const verdict: FarmEconomics['verdict'] = net >= ECON.farm_min_usd ? 'Farm' : net > 0 ? 'Marginal' : 'Skip';
+  return {
+    plan_usd: plan,
+    drop_usd: Math.round(drop * 100) / 100,
+    fees_usd: Math.round(fees * 100) / 100,
+    net_usd: Math.round(net * 100) / 100,
+    net_per_hour: Math.round(netPerHour * 100) / 100,
+    verdict,
+  };
 }
 
 /** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
@@ -680,44 +820,58 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
   return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
 }
 
+/** The weekly action that keeps a position counted, in the category's own words. */
+function weeklyFor(p: SnapshotProtocol, chain: string): string {
+  const c = (p.category ?? '').toLowerCase();
+  const name = p.name;
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `borrow a little against the deposit and repay it on ${name}`;
+  if (c.includes('dex') || c.includes('yield') || c.includes('farm')) return `rebalance the ${name} pool position on ${chain}`;
+  if (c.includes('perpetual') || c.includes('derivative') || c.includes('basis')) return `roll the ${name} hedge forward`;
+  if (c.includes('prediction')) return `take one more ${name} market position`;
+  if (c.includes('stable')) return `mint and repay a little of the ${name} stable asset`;
+  if (c.includes('rwa')) return `add a little to the ${name} yield position`;
+  return `make one deposit, swap or vote on ${name}`;
+}
+
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
+ * A protocol's farm plan: six steps, each an action with a cost and a time, and a closing step that
+ * states the plan's expected drop, fee estimate and net. Every input is the protocol's own record.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, econ: FarmEconomics): FarmStep[] {
   const chain = chainOf(p);
-  const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  const action = actionFor(p, capital, chain);
-  const gas = capital >= 150 ? 8 : 4;
+  const capital = econ.plan_usd;
+  const weekly = chain === 'Ethereum' ? '$2 a week' : CHEAP_FEES.has(chain) ? '$0.20 a week' : '$0.50 a week';
+  const weeklyAction = weeklyFor(p, chain);
+  const capitalText = `$${capital.toLocaleString('en-US')}`;
   return [
     {
-      text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
-      cost: 'under $3 of gas for the first transaction',
+      text: `Use a fresh wallet for this ${p.category ?? 'protocol'} position on ${chain}; keep the seed phrase offline and never reuse a wallet that holds other funds.`,
+      cost: 'no fee beyond the first transaction',
       time: '5 minutes',
     },
     {
-      text: action,
-      cost: `$${capital} of capital and about $${gas} of gas`,
+      text: actionFor(p, capital, chain).replace(`$${capital} `, `${capitalText} `),
+      cost: `${capitalText} of capital and the setup gas`,
       time: '15 minutes to set up',
     },
     {
-      text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
-      cost: 'about $2 of gas a week',
-      time: '10 minutes a week',
+      text: `Then ${weeklyAction} once a week for ${ECON.weeks} weeks, so the activity is counted in more than one snapshot.`,
+      cost: weekly,
+      time: '12 minutes a week',
     },
     {
-      text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
-      cost: `the $${capital} stays in the position`,
+      text: `Hold the position for at least ${hold} days; the ${capitalText} stays at risk and earns the protocol's own yield until you withdraw.`,
+      cost: `${capitalText} stays in the position`,
       time: `${hold} days`,
     },
     {
-      text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`,
+      text: `Claim only from ${p.name}'s own site: open the address from the app itself, check it before signing, and never pay to claim.`,
       cost: 'no fee to check, and never pay to claim',
       time: '10 minutes',
     },
     {
-      text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
+      text: `Log the wallet, dates and transaction hashes. The plan's expected drop is $${econ.drop_usd.toFixed(2)} against $${econ.fees_usd.toFixed(2)} of fees: $${econ.net_usd.toFixed(2)} net over ${ECON.hours} hours, ${econ.verdict === 'Farm' ? 'worth farming' : econ.verdict === 'Skip' ? 'not worth farming' : 'marginal'}.`,
       cost: 'nothing but the log',
       time: '5 minutes',
     },
@@ -762,7 +916,24 @@ export function radarRow(row: BoardRow, watchlist: string[]): RadarRow {
     rank_p95: row.rank_p95,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    plan_usd: row.plan_usd,
+    drop_usd: row.drop_usd,
+    fees_usd: row.fees_usd,
+    net_usd: row.net_usd,
+    net_per_hour: row.net_per_hour,
+    verdict: row.verdict,
   };
+}
+
+/** A short, stable checksum of the board's rank, slug and value triples. */
+function boardChecksum(rows: BoardRow[]): string {
+  let h = 2166136261;
+  const text = rows.map((r) => `${r.slug}:${r.rank}:${r.implied_value_usd}`).join('|');
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
 }
 
 /** Everything the dashboard renders, from the snapshot. */
@@ -786,6 +957,12 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     board_size: board.length,
     early_size: coverage.early,
     live_size: live.length,
+    worth_farming: board.filter((row) => row.verdict === 'Farm').length,
+    farm_threshold_usd: ECON.farm_min_usd,
+    econ_share: ECON.share,
+    econ_weeks: ECON.weeks,
+    econ_hours: ECON.hours,
+    board_checksum: boardChecksum(board),
     rows: board.map((row) => radarRow(row, snapshot.watchlist)),
     live,
   };
