@@ -6,6 +6,10 @@
 
 A radar for protocols whose token does not exist yet: it reads one sealed DefiLlama snapshot, scores every pre-token protocol by an implied value derived from its TVL, seven-day growth and tokenless age, ranks the board, and gives each protocol a farm plan with what it costs and how long it takes.
 
+## Design
+
+The page is a printed markets sheet, not a terminal: paper, ink, one vermilion accent, hairline rules, serif figures. `DESIGN.md` records the direction, the dials (ENERGY 2 / RHYTHM 2 / MOTION 1), and the reason for each choice. The dashboard is built with the [anti-slop](https://github.com/miqdadbadjuber/anti-slop) rules as a filter: no gradients, glow, shadow, radius, background pattern or looping motion.
+
 ## Run it
 
 ```sh

@@ -117,6 +117,7 @@ export interface RadarRow {
   mcap_usd: number | null;
   listed_at: string | null;
   age_days: number | null;
+  on_watchlist: boolean;
   implied_value_usd: number;
   growth_multiplier: number;
   maturity_multiplier: number;
@@ -391,7 +392,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 }
 
 /** A board row's compact form for data.js, with the farm plan generated in the page. */
-export function radarRow(row: BoardRow): RadarRow {
+export function radarRow(row: BoardRow, watchlist: string[]): RadarRow {
   return {
     rank: row.rank,
     slug: row.slug,
@@ -403,6 +404,7 @@ export function radarRow(row: BoardRow): RadarRow {
     mcap_usd: row.mcap_usd,
     listed_at: row.listed_at,
     age_days: row.age_days,
+    on_watchlist: watchlist.includes(row.slug),
     implied_value_usd: row.implied_value_usd,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
@@ -427,7 +429,7 @@ export function buildRadar(
     board_size: board.length,
     early_size: early,
     live_size: live.length,
-    rows: board.map(radarRow),
+    rows: board.map((row) => radarRow(row, snapshot.watchlist)),
     live,
   };
   return { board, radar };

@@ -3,30 +3,29 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar — pre-token protocols ranked by implied value</title>
-<meta name="description" content="A radar for protocols whose token does not exist yet: every watchlist protocol ranked by an implied value derived from TVL, seven-day growth and tokenless age, with a farm plan for each.">
+<title>Token Radar, tokenless protocols ranked by implied value</title>
+<meta name="description" content="Every watchlist protocol and the largest tokenless protocols below the floor, ranked by an implied value built from TVL, seven-day growth and tokenless age, with a farm plan for each.">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<a class="skip" href="#app">Skip to the radar</a>
-<header class="topbar">
-  <div class="brand">
-    <span class="mark" aria-hidden="true"><span class="mark-ring"></span><span class="mark-dot"></span></span>
-    <span class="wordmark">TOKEN<span>RADAR</span></span>
-    <span class="ver" id="ver">radar-2</span>
+<a class="skip" href="#app">Skip to the board</a>
+<header class="masthead">
+  <div class="mast-row">
+    <nav class="mast-nav" aria-label="Primary">
+      <a class="wordmark" href="#" id="home">Token Radar</a>
+    </nav>
+    <p class="edition" id="edition">DefiLlama snapshot</p>
+    <p class="floor" id="floor">Floor</p>
   </div>
-  <div class="topmeta">
-    <span id="asof">snapshot</span>
-    <span class="sep">/</span>
-    <span>DefiLlama</span>
-    <span class="sep">/</span>
-    <span id="floor">floor</span>
-  </div>
+  <div class="rule-double" aria-hidden="true"></div>
 </header>
-<main id="app" tabindex="-1" aria-busy="true"></main>
+<main id="app" tabindex="-1" aria-busy="true">
+  <p class="state" id="boot">Reading the snapshot.</p>
+  <noscript><p class="state">This page needs JavaScript to render the board.</p></noscript>
+</main>
 <footer class="foot">
-  <p><strong>Token Radar</strong> reads one sealed DefiLlama snapshot. It never calls the network: every number on the page is in the snapshot it was built from.</p>
   <p id="footsrc">Source: DefiLlama protocols.</p>
+  <p>One sealed snapshot. No network requests. Built for make.fun's token-radar-01 bounty.</p>
 </footer>
 <script src="../data.js"></script>
 <script src="app.js"></script>
